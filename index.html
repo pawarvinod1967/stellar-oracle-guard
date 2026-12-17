@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stellar SAC Dual-Oracle Guarded Settlement (Protocol 30 Testnet)</title>
+  <link rel="icon" href="data:," />
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0b111e; color: #e2e8f0; padding: 24px; display: flex; justify-content: center; margin: 0; }
+    .container { max-width: 800px; width: 100%; }
+    h1 { color: #38bdf8; font-size: 1.45rem; margin-bottom: 18px; }
+    .card { background: #131c2e; border: 1px solid #1e293b; border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+    h2 { margin-top: 0; font-size: 1.05rem; color: #f8fafc; }
+    button { background: #0284c7; color: #fff; border: none; padding: 10px 16px; border-radius: 6px; font-weight: 600; cursor: pointer; margin-top: 6px; }
+    button:hover { background: #0369a1; }
+    button:disabled { background: #334155; cursor: not-allowed; }
+    .badge { display: inline-block; padding: 4px 11px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; background: #064e3b; color: #34d399; margin-right: 10px; }
+    .badge.err { background: #7f1d1d; color: #fca5a5; }
+    input { width: 100%; box-sizing: border-box; padding: 9px 12px; margin: 6px 0 14px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 0.95rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.84rem; color: #94a3b8; word-break: break-all; line-height: 1.55; }
+    .bal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+    .bal-box { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 12px; }
+    #logBox { background: #090d16; border: 1px solid #1e293b; border-radius: 6px; padding: 14px; font-family: ui-monospace, monospace; font-size: 0.83rem; white-space: pre-wrap; line-height: 1.5; max-height: 300px; overflow-y: auto; }
+    a { color: #38bdf8; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <h1>Stellar SAC Dual-Oracle Guarded Settlement (Protocol 30 Testnet)</h1>
+
+  <div class="card">
+    <h2>1. Instant Testnet Accounts (Friendbot Funded)</h2>
+    <button id="btnWallets">Generate &amp; Fund Payer + Payee Wallets</button>
+    <div id="walletInfo" class="mono" style="margin-top:12px;">No wallets generated yet.</div>
+  </div>
+
+  <div class="card">
+    <h2>2. Dual-Feed Oracle Guard &amp; Freshness Check</h2>
+    <p class="mono">Native XLM SAC: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC</p>
+    <div style="margin:12px 0;">
+      Feed A (Coinbase): <span id="feedA" class="badge">Loading...</span>
+      Feed B (Kraken): <span id="feedB" class="badge">Loading...</span>
+      Median: <span id="medianPrice" class="badge">--</span>
+    </div>
+    <p id="freshnessInfo" class="mono">Last verified: --</p>
+    <button id="btnRefresh">Refresh Oracle Feeds</button>
+  </div>
+
+  <div class="card">
+    <h2>3. Execute Guarded SAC Settlement</h2>
+    <label>Minimum Acceptable XLM/USD Price Floor ($):</label>
+    <input type="number" id="priceFloor" step="0.01" value="0.05" />
+    <label>Max Allowed Spread Between Oracles (%):</label>
+    <input type="number" id="maxSpread" step="0.1" value="2.0" />
+    <label>Amount to Transfer via SAC (XLM):</label>
+    <input type="number" id="amountXlm" step="1" value="25" />
+    <button id="btnSettle">Verify Dual-Oracle &amp; Invoke SAC Transfer</button>
+  </div>
+
+  <div class="card">
+    <h2>4. Live Execution Log &amp; On-Chain Proof</h2>
+    <div id="logBox">Ready.</div>
+  </div>
+</div>
+<script>
+  const buildUrl = (sub, host, path) => ["https://", sub, ".", host, path].join("");
+  const SDK_PRIMARY = buildUrl("cdn", "jsdelivr.net", "/npm/@stellar/stellar-sdk@latest/dist/stellar-sdk.min.js");
+  const SDK_FALLBACK = ["https://", "unpkg.com", "/@stellar/stellar-sdk@latest/dist/stellar-sdk.min.js"].join("");
+  const RPC_URL = buildUrl("soroban-testnet", "stellar.org", "");
+  const HORIZON_URL = buildUrl("horizon-testnet", "stellar.org", "");
+  const FB_URL = buildUrl("friendbot", "stellar.org", "");
+  const CB_URL = buildUrl("api", "coinbase.com", "/v2/prices/XLM-USD/spot");
+  const KR_URL = buildUrl("api", "kraken.com", "/0/public/Ticker?pair=XLMUSD");
+  const EXP_URL = ["https://", "stellar.expert", "/explorer/testnet/tx/"].join("");
+
+  const SAC_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+  const PASSPHRASE = "Test SDF Network ; September 2015";
+  const MAX_ORACLE_AGE_MS = 30000;
+
+  let payer = null;
+  let payee = null;
+  let oracle = { priceA: null, priceB: null, median: null, spread: null, ts: 0 };
+
+  const log = (m) => {
+    const b = document.getElementById("logBox");
+    b.textContent += "\n[" + new Date().toLocaleTimeString() + "] " + m;
+    b.scrollTop = b.scrollHeight;
+  };
+
+  (function loadSdk() {
+    const s = document.createElement("script");
+    s.src = SDK_PRIMARY;
+    s.onload = () => log("Stellar SDK (@latest) loaded successfully.");
+    s.onerror = () => {
+      const s2 = document.createElement("script");
+      s2.src = SDK_FALLBACK;
+      s2.onload = () => log("Stellar SDK (@latest) loaded via fallback CDN.");
+      s2.onerror = () => log("ERROR: Failed to load Stellar SDK.");
+      document.head.appendChild(s2);
+    };
+    document.head.appendChild(s);
+  })();
+
+  async function fetchXlmBalance(pubKey) {
+    const res = await fetch(HORIZON_URL + "/accounts/" + pubKey);
+    if (!res.ok) return "0.0000";
+    const data = await res.json();
+    const native = data.balances.find(b => b.asset_type === "native");
+    return native ? parseFloat(native.balance).toFixed(4) : "0.0000";
+  }
+
+  async function renderWallets() {
+    if (!payer || !payee) return;
+    const [balPayer, balPayee] = await Promise.all([
+      fetchXlmBalance(payer.publicKey()),
+      fetchXlmBalance(payee.publicKey())
+    ]);
+    document.getElementById("walletInfo").innerHTML =
+      '<div class="bal-grid">' +
+        '<div class="bal-box"><b>Payer Account</b><br/>Pub: ' + payer.publicKey() + '<br/>Sec: ' + payer.secret() + '<br/>Balance: <span style="color:#34d399;font-weight:700;">' + balPayer + ' XLM</span></div>' +
+        '<div class="bal-box"><b>Payee Account</b><br/>Pub: ' + payee.publicKey() + '<br/>Sec: ' + payee.secret() + '<br/>Balance: <span style="color:#34d399;font-weight:700;">' + balPayee + ' XLM</span></div>' +
+      '</div>';
+  }
+
+  async function setupWallets() {
+    if (typeof StellarSdk === "undefined") return log("ERROR: StellarSdk still initializing, retry in 1 second.");
+    const btn = document.getElementById("btnWallets");
+    btn.disabled = true;
+    log("Generating Payer & Payee keypairs and funding via Friendbot...");
+    try {
+      payer = StellarSdk.Keypair.random();
+      payee = StellarSdk.Keypair.random();
+      const [r1, r2] = await Promise.all([
+        fetch(FB_URL + "/?addr=" + payer.publicKey()),
+        fetch(FB_URL + "/?addr=" + payee.publicKey())
+      ]);
+      if (!r1.ok || !r2.ok) throw new Error("Friendbot funding failed.");
+      await renderWallets();
+      log("SUCCESS: Both Testnet accounts funded with 10,000 XLM each.");
+    } catch (e) {
+      log("Wallet Error: " + e.message);
+    }
+    btn.disabled = false;
+  }
+
+  async function refreshOracles() {
+    const [a, b, m] = ["feedA", "feedB", "medianPrice"].map(id => document.getElementById(id));
+    a.textContent = b.textContent = "Loading...";
+    a.className = b.className = m.className = "badge";
+    try {
+      const [cb, kr] = await Promise.all([
+        fetch(CB_URL, { cache: "no-store" }).then(r => r.json()),
+        fetch(KR_URL, { cache: "no-store" }).then(r => r.json())
+      ]);
+      const pA = parseFloat(cb.data.amount);
+      const pB = parseFloat(kr.result[Object.keys(kr.result)[0]].c[0]);
+      if (isNaN(pA) || isNaN(pB) || pA <= 0 || pB <= 0) throw new Error("Invalid oracle price payload.");
+
+      const med = (pA + pB) / 2;
+      const spr = (Math.abs(pA - pB) / med) * 100;
+      oracle = { priceA: pA, priceB: pB, median: med, spread: spr, ts: Date.now() };
+
+      a.textContent = "$" + pA.toFixed(5);
+      b.textContent = "$" + pB.toFixed(5);
+      m.textContent = "$" + med.toFixed(5) + " (Spread: " + spr.toFixed(3) + "%)";
+      document.getElementById("freshnessInfo").textContent = "Last verified: " + new Date(oracle.ts).toLocaleTimeString() + " (Fresh < 30s)";
+      log("Oracle updated -> Coinbase: $" + pA.toFixed(5) + " | Kraken: $" + pB.toFixed(5) + " | Median: $" + med.toFixed(5) + " | Spread: " + spr.toFixed(3) + "%");
+    } catch (e) {
+      a.textContent = b.textContent = "Error";
+      m.textContent = "Feed Error";
+      a.className = b.className = m.className = "badge err";
+      log("Oracle Error: " + e.message);
+    }
+  }
+
+  async function waitForHorizonConfirmation(hash) {
+    for (let i = 0; i < 20; i++) {
+      const res = await fetch(HORIZON_URL + "/transactions/" + hash);
+      if (res.ok) return await res.json();
+      await new Promise(r => setTimeout(r, 1500));
+    }
+    throw new Error("Timed out waiting for ledger confirmation.");
+  }
+
+  async function executeSettlement() {
+    if (!payer || !payee) return log("GUARD BLOCKED: Generate & fund Payer + Payee wallets first.");
+    const floor = parseFloat(document.getElementById("priceFloor").value);
+    const maxSpr = parseFloat(document.getElementById("maxSpread").value);
+    const xlm = parseFloat(document.getElementById("amountXlm").value);
+    if (isNaN(floor) || isNaN(maxSpr) || isNaN(xlm) || xlm <= 0) {
+      return log("GUARD BLOCKED: Enter valid positive numbers for floor, spread, and XLM amount.");
+    }
+    if (!oracle.median || Date.now() - oracle.ts > MAX_ORACLE_AGE_MS) {
+      log("Oracle stale (>30s) or uninitialized. Fetching fresh feeds...");
+      await refreshOracles();
+      if (!oracle.median) return;
+    }
+    if (oracle.median < floor) {
+      return log("GUARD REJECTED: Median $" + oracle.median.toFixed(5) + " is below floor $" + floor.toFixed(4) + ".");
+    }
+    if (oracle.spread > maxSpr) {
+      return log("GUARD REJECTED: Spread " + oracle.spread.toFixed(3) + "% exceeds max allowed " + maxSpr.toFixed(2) + "%.");
+    }
+
+    const btn = document.getElementById("btnSettle");
+    btn.disabled = true;
+    try {
+      log("Guards PASSED (Median $" + oracle.median.toFixed(5) + " >= $" + floor + ", Spread " + oracle.spread.toFixed(3) + "% <= " + maxSpr + "%).");
+      log("Invoking Native XLM SAC transfer(" + xlm + " XLM = " + Math.round(xlm * 1e7) + " stroops)...");
+
+      const server = new StellarSdk.rpc.Server(RPC_URL);
+      const acct = await server.getAccount(payer.publicKey());
+      const contract = new StellarSdk.Contract(SAC_ID);
+      const stroops = BigInt(Math.round(xlm * 1e7));
+
+      const tx = new StellarSdk.TransactionBuilder(acct, {
+        fee: StellarSdk.BASE_FEE,
+        networkPassphrase: PASSPHRASE
+      })
+        .addOperation(
+          contract.call(
+            "transfer",
+            StellarSdk.nativeToScVal(payer.publicKey(), { type: "address" }),
+            StellarSdk.nativeToScVal(payee.publicKey(), { type: "address" }),
+            StellarSdk.nativeToScVal(stroops, { type: "i128" })
+          )
+        )
+        .setTimeout(30)
+        .build();
+
+      const prep = await server.prepareTransaction(tx);
+      prep.sign(payer);
+
+      const res = await server.sendTransaction(prep);
+      if (res.status === "ERROR") throw new Error("RPC Error: " + JSON.stringify(res.errorResult));
+
+      log("Submitted Tx Hash: " + res.hash + " — waiting for ledger confirmation...");
+      const txInfo = await waitForHorizonConfirmation(res.hash);
+
+      if (txInfo.successful) {
+        await renderWallets();
+        const url = EXP_URL + res.hash;
+        document.getElementById("logBox").innerHTML +=
+          "\n[" + new Date().toLocaleTimeString() + "] ✅ SETTLED ON-CHAIN! Ledger #" + txInfo.ledger +
+          " | Fee Paid: " + txInfo.fee_charged + " stroops" +
+          "\nOn-Chain Proof: <a href='" + url + "' target='_blank'>" + url + "</a>";
+        document.getElementById("logBox").scrollTop = document.getElementById("logBox").scrollHeight;
+      } else {
+        log("Transaction failed on ledger: " + JSON.stringify(txInfo));
+      }
+    } catch (e) {
+      log("Settlement Error: " + e.message);
+    }
+    btn.disabled = false;
+  }
+
+  document.getElementById("btnWallets").addEventListener("click", setupWallets);
+  document.getElementById("btnRefresh").addEventListener("click", refreshOracles);
+  document.getElementById("btnSettle").addEventListener("click", executeSettlement);
+  window.addEventListener("DOMContentLoaded", refreshOracles);
+</script>
+</body>
+</html>
